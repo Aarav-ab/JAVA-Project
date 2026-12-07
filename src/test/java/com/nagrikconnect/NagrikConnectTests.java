@@ -6,17 +6,23 @@ import com.nagrikconnect.exception.NagrikException;
 import com.nagrikconnect.model.CivicModels;
 import com.nagrikconnect.model.Complaint;
 import com.nagrikconnect.model.User;
+import com.nagrikconnect.repository.JdbcCivicRepository;
+import com.nagrikconnect.repository.JdbcComplaintRepository;
 import com.nagrikconnect.service.*;
 import com.nagrikconnect.util.AppUtils;
+import com.sun.net.httpserver.HttpServer;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
+import java.net.InetSocketAddress;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.LocalDateTime;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -252,6 +258,58 @@ class NagrikConnectTests {
             Complaint unassigned = complaintService.getComplaintById("GRV-2025-W14-8902");
             assertEquals(Complaint.Status.PENDING_DISPATCH, unassigned.getStatus());
             assertNull(unassigned.getAssignedWorkerId());
+        }
+    }
+
+    @Nested
+    class MapTileFetchingTests {
+
+        @Test
+        void sendsUserAgentCachesTilesAndRejectsBlockedResponses() throws Exception {
+            byte[] fakePng = new byte[]{(byte) 0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A};
+            AtomicInteger requestCount = new AtomicInteger();
+            AtomicReference<String> receivedUserAgent = new AtomicReference<>();
+
+            HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+            server.createContext("/tiles/", exchange -> {
+                requestCount.incrementAndGet();
+                receivedUserAgent.set(exchange.getRequestHeaders().getFirst("User-Agent"));
+                String path = exchange.getRequestURI().getPath();
+                if (path.endsWith("/15/1/2.png")) {
+                    exchange.getResponseHeaders().add("x-blocked", "Access denied");
+                    exchange.sendResponseHeaders(200, fakePng.length);
+                    exchange.getResponseBody().write(fakePng);
+                } else {
+                    exchange.getResponseHeaders().add("Content-Type", "image/png");
+                    exchange.sendResponseHeaders(200, fakePng.length);
+                    exchange.getResponseBody().write(fakePng);
+                }
+                exchange.close();
+            });
+            server.start();
+
+            try {
+                String template = "http://127.0.0.1:" + server.getAddress().getPort() + "/tiles/%d/%d/%d.png";
+                CivicAdminService service = new CivicAdminService(
+                        new JdbcCivicRepository(), new JdbcComplaintRepository(), template);
+
+                assertNull(service.fetchMapTile(-1, 0, 0));
+                assertNull(service.fetchMapTile(15, 1 << 15, 0));
+
+                byte[] tile = service.fetchMapTile(15, 10, 20);
+                assertArrayEquals(fakePng, tile);
+                assertEquals(CivicAdminService.USER_AGENT, receivedUserAgent.get());
+                assertEquals(1, requestCount.get());
+
+                byte[] cachedTile = service.fetchMapTile(15, 10, 20);
+                assertArrayEquals(fakePng, cachedTile);
+                assertEquals(1, requestCount.get(), "Tile should be served from memory cache");
+
+                assertNull(service.fetchMapTile(15, 1, 2), "Blocked tile responses must be rejected");
+                assertEquals(2, requestCount.get());
+            } finally {
+                server.stop(0);
+            }
         }
     }
 }

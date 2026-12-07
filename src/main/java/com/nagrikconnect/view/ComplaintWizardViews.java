@@ -12,6 +12,7 @@ import com.nagrikconnect.util.AppUtils;
 import com.nagrikconnect.util.AudioRecorderUtil;
 import javafx.animation.KeyFrame;
 import javafx.animation.Timeline;
+import javafx.application.Platform;
 import javafx.geometry.Insets;
 import javafx.geometry.Pos;
 import javafx.scene.Parent;
@@ -31,6 +32,7 @@ import javafx.stage.Modality;
 import javafx.stage.Stage;
 import javafx.util.Duration;
 
+import java.io.ByteArrayInputStream;
 import java.io.File;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -463,6 +465,7 @@ public final class ComplaintWizardViews {
         private double currentLat;
         private double currentLon;
         private int zoomLevel = 15;
+        private long renderGeneration = 0;
 
         private TextField addressField;
         private TextField pinField;
@@ -626,6 +629,7 @@ public final class ComplaintWizardViews {
         }
 
         private void renderMapTiles() {
+            final long generation = ++renderGeneration;
             mapCanvas.getChildren().clear();
 
             for (int gx = 0; gx < MAP_WIDTH; gx += 64) {
@@ -658,14 +662,27 @@ public final class ComplaintWizardViews {
                     double py = offsetY + dy * TILE_SIZE;
                     if (px + TILE_SIZE < 0 || px > MAP_WIDTH || py + TILE_SIZE < 0 || py > MAP_HEIGHT) continue;
 
-                    String tileUrl = "https://tile.openstreetmap.org/" + zoomLevel + "/" + tx + "/" + ty + ".png";
-                    Image tileImg = new Image(tileUrl, true);
-                    ImageView iv = new ImageView(tileImg);
+                    ImageView iv = new ImageView();
                     iv.setFitWidth(TILE_SIZE);
                     iv.setFitHeight(TILE_SIZE);
                     iv.setLayoutX(px);
                     iv.setLayoutY(py);
                     mapCanvas.getChildren().add(iv);
+
+                    nav.getCivicAdminService().fetchMapTileAsync(zoomLevel, tx, ty)
+                            .thenAccept(bytes -> {
+                                if (bytes == null || bytes.length == 0) return;
+                                Runnable applyImage = () -> {
+                                    if (generation == renderGeneration) {
+                                        iv.setImage(new Image(new ByteArrayInputStream(bytes)));
+                                    }
+                                };
+                                if (Platform.isFxApplicationThread()) {
+                                    applyImage.run();
+                                } else {
+                                    Platform.runLater(applyImage);
+                                }
+                            });
                 }
             }
 

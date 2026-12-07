@@ -18,29 +18,51 @@ import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.time.Duration;
+import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
 
 /**
- * Consolidated service for Field Crew management, Municipal Departments, Announcements, and Nominatim Reverse Geocoding.
+ * Consolidated service for Field Crew management, Municipal Departments, Announcements,
+ * OpenStreetMap tile fetching, and Nominatim Reverse Geocoding.
  */
 public class CivicAdminService {
+
+    public static final String USER_AGENT = "NagrikConnect-JavaFX/2.0";
+    private static final String DEFAULT_TILE_URL_TEMPLATE = "https://tile.openstreetmap.org/%d/%d/%d.png";
+    private static final int MAX_CACHED_TILES = 256;
 
     public record GeocodingResult(String address, String pinCode) {}
 
     private final JdbcCivicRepository civicRepository;
     private final JdbcComplaintRepository complaintRepository;
     private final HttpClient httpClient;
+    private final String tileUrlTemplate;
+    private final Map<String, byte[]> tileCache = Collections.synchronizedMap(
+            new LinkedHashMap<>(128, 0.75f, true) {
+                @Override
+                protected boolean removeEldestEntry(Map.Entry<String, byte[]> eldest) {
+                    return size() > MAX_CACHED_TILES;
+                }
+            });
 
     public CivicAdminService() {
         this(new JdbcCivicRepository(), new JdbcComplaintRepository());
     }
 
     public CivicAdminService(JdbcCivicRepository civicRepository, JdbcComplaintRepository complaintRepository) {
+        this(civicRepository, complaintRepository, DEFAULT_TILE_URL_TEMPLATE);
+    }
+
+    public CivicAdminService(JdbcCivicRepository civicRepository, JdbcComplaintRepository complaintRepository, String tileUrlTemplate) {
         this.civicRepository = civicRepository;
         this.complaintRepository = complaintRepository;
+        this.tileUrlTemplate = tileUrlTemplate;
         this.httpClient = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(6)).build();
     }
 
@@ -201,12 +223,59 @@ public class CivicAdminService {
         }
     }
 
+    /**
+     * Fetches an OpenStreetMap raster tile asynchronously with the required application User-Agent
+     * and caches successful responses in memory to comply with OSM tile usage policy.
+     */
+    public CompletableFuture<byte[]> fetchMapTileAsync(int zoom, int x, int y) {
+        if (zoom < 0 || zoom > 19) {
+            return CompletableFuture.completedFuture(null);
+        }
+        int maxTile = 1 << zoom;
+        if (x < 0 || x >= maxTile || y < 0 || y >= maxTile) {
+            return CompletableFuture.completedFuture(null);
+        }
+
+        String cacheKey = zoom + "/" + x + "/" + y;
+        byte[] cached = tileCache.get(cacheKey);
+        if (cached != null) {
+            return CompletableFuture.completedFuture(cached);
+        }
+
+        String url = String.format(Locale.US, tileUrlTemplate, zoom, x, y);
+        HttpRequest req = HttpRequest.newBuilder()
+                .uri(URI.create(url))
+                .timeout(Duration.ofSeconds(10))
+                .header("User-Agent", USER_AGENT)
+                .header("Accept", "image/png,image/*;q=0.9,*/*;q=0.8")
+                .GET()
+                .build();
+
+        return httpClient.sendAsync(req, HttpResponse.BodyHandlers.ofByteArray())
+                .thenApply(resp -> {
+                    byte[] body = resp.body();
+                    if (resp.statusCode() != 200
+                            || resp.headers().firstValue("x-blocked").isPresent()
+                            || body == null
+                            || body.length == 0) {
+                        return null;
+                    }
+                    tileCache.put(cacheKey, body);
+                    return body;
+                })
+                .exceptionally(ex -> null);
+    }
+
+    public byte[] fetchMapTile(int zoom, int x, int y) {
+        return fetchMapTileAsync(zoom, x, y).join();
+    }
+
     private JsonObject fetchNominatim(double lat, double lon, int zoom) throws Exception {
         String url = String.format(Locale.US,
                 "https://nominatim.openstreetmap.org/reverse?format=jsonv2&lat=%.6f&lon=%.6f&addressdetails=1%s",
                 lat, lon, zoom > 0 ? "&zoom=" + zoom : "");
         HttpRequest req = HttpRequest.newBuilder().uri(URI.create(url)).timeout(Duration.ofSeconds(8))
-                .header("User-Agent", "NagrikConnect-JavaFX/2.0").GET().build();
+                .header("User-Agent", USER_AGENT).GET().build();
         HttpResponse<String> resp = httpClient.send(req, HttpResponse.BodyHandlers.ofString());
         return resp.statusCode() == 200 ? JsonParser.parseString(resp.body()).getAsJsonObject() : null;
     }
